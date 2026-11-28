@@ -1,27 +1,43 @@
+# Environments & secrets
+.env
+.env.*
+!.env.example
+backend/.venv/
+.venv/
 venv/
+
+# Python caches & compiled bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Node / Electron / Frontend builds
 node_modules/
-dist/
+frontend/node_modules/
 build/
+frontend/build/
+dist/
+
+# Runtime caches, logs & generated spreadsheets
+backend/.cache/
+*.xlsx
+*.csv
+*.log
+
+# OS metadata & native binaries
+.DS_Store
+Thumbs.db
 *.dll
 *.exe
-__pycache__/
-*.pyc
 
-# Artefatti di build del backend. Sono rigenerati da PyInstaller + appimagetool a
-# ogni ricostruzione e pesano centinaia di MB: AppDir contiene 6222 file e
-# l'AppImage da solo supera i 100MB, il limite oltre cui GitHub rifiuta il push.
-# I binari delle release vanno allegati alla pagina Releases, non committati.
+# PyInstaller / AppImage packaging artifacts
 backend/dist/
 backend/build/
 backend/AppDir/
 *.AppImage
 backend/vendor/
 
-# Copie di backup locali: prima di modificare un file se ne salva una copia con un
-# numero in coda (app.py -> app1.py, SearchForm.js -> SearchForm1.js). Servono per il
-# diff manuale e il rollback, restano solo sulla macchina.
-# I percorsi sono ancorati apposta: un pattern generico tipo *[0-9].py escluderebbe
-# migliaia di file legittimi dentro backend/AppDir/usr/bin/_internal (torch, ecc).
+# Local numbered scratch backups
 /main[0-9]*.js
 /preload[0-9]*.js
 /package[0-9]*.json
@@ -34,9 +50,3 @@ backend/vendor/
 /frontend/src/components/*[0-9].js
 /frontend/src/components/mesh[0-9]*.json
 /docs/*_backup.md
-
-
-# Output delle run locali: export della ricerca e tabella dei punteggi. Si rigenerano
-# lanciando una ricerca, non vanno versionati.
-/df_scores.csv
-/*_gse_Filt_analysis_*.xlsx

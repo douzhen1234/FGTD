@@ -280,22 +280,31 @@ ipcMain.handle('choose-save-location', async () => {
 // FGTD_HEADLESS=1 garantisce che in produzione non compaia mai una finestra
 // Chrome; per il debug si lancia l'app con FGTD_HEADLESS=0 nell'ambiente.
 function backendEnv() {
-  const vendorPath = isDev
-    ? path.join(__dirname, 'backend', 'vendor')
-    : path.join(process.resourcesPath, 'backend', 'vendor');
-
-  if (!fs.existsSync(vendorPath)) {
-    console.warn(`[Backend] Chrome imbarcato non trovato in ${vendorPath}.`);
-    console.warn('[Backend] In sviluppo, lancia: tools/fetch_chrome.sh');
-  } else {
-    console.log('[Backend] Chrome imbarcato:', vendorPath);
-  }
-
-  return {
+  // NCBI API key (optional): read strictly from environment when configured.
+  const ncbiApiKey = (process.env.FGTD_NCBI_API_KEY || '').trim();
+  const envVars = {
     ...process.env,
-    FGTD_VENDOR_DIR: vendorPath,
     FGTD_HEADLESS: process.env.FGTD_HEADLESS || '1',
   };
+  if (ncbiApiKey) {
+    envVars.FGTD_NCBI_API_KEY = ncbiApiKey;
+  } else {
+    delete envVars.FGTD_NCBI_API_KEY;
+  }
+
+  return envVars;
+}
+
+// Python locale del venv di sviluppo. Serve quando il backend AppImage Linux
+// non e' disponibile (Windows/macOS): li' il backend gira come script Python.
+function resolveLocalPython() {
+  const candidates = [
+    path.join(__dirname, 'backend', '.venv', 'Scripts', 'python.exe'),
+    path.join(__dirname, 'backend', '.venv', 'bin', 'python'),
+    path.join(__dirname, 'venv', 'Scripts', 'python.exe'),
+    path.join(__dirname, 'venv', 'bin', 'python'),
+  ];
+  return candidates.find((candidate) => fs.existsSync(candidate)) || null;
 }
 
 function startBackend() {
@@ -313,6 +322,14 @@ function startBackend() {
 
   try {
       if (!fs.existsSync(basePath)) {
+          // Su Windows/macOS l'AppImage Linux non esiste: se c'e' un venv
+          // locale con le dipendenze, si avvia direttamente app.py.
+          console.warn(`[Backend] AppImage non trovato (${basePath}).`);
+          if (resolveLocalPython()) {
+              console.log('[Backend] Fallback: avvio backend/app.py con il Python locale.');
+              startBackend1();
+              return;
+          }
           throw new Error(`AppImage not found at: ${basePath}`);
       }
       try {
@@ -356,8 +373,15 @@ function startBackend1() {
     return;
   }
 
-  const pythonExecutable = path.join(__dirname, 'venv', 'bin', 'python'); // Usa 'python3' o adatta il path al tuo venv
+  const pythonExecutable = resolveLocalPython(); // venv locale, cross-platform
   const scriptPath = path.join(__dirname, 'backend','app.py'); 
+
+  if (!pythonExecutable) {
+      const msg = 'Nessun Python di venv trovato. Crea backend/.venv e installa backend/requirements.txt.';
+      console.error('[Backend] ' + msg);
+      dialog.showErrorBox("Backend Error", msg);
+      return;
+  }
 
   console.log('Python executable path:', pythonExecutable);
   console.log('Script path:', scriptPath);

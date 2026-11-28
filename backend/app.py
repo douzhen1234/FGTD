@@ -1,23 +1,16 @@
 from flask import Flask, request, jsonify
-# Aggiungi questi import in cima ad app.py
-# Assicurati che lo scraper importi correttamente le sue dipendenze
-from scraper import search_total_pages_and_series_count, process_data, build_driver
+from scraper import check_query_with_spelling, process_data, DEFAULT_NCBI_EMAIL
 from flask_cors import CORS
 import logging
 import queue
 import sys
 import os
-import multiprocessing  # <--- IMPORT NECESSARIO PER WINDOWS
-
-# La costruzione del WebDriver vive in scraper.py (build_driver): qui non si configura Chrome.
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-import re
+import multiprocessing
 
 # Disabilita i log di Flask e Werkzeug
 log = logging.getLogger('werkzeug')
 log.setLevel(logging.ERROR)
+
 
 def get_base_path():
     if getattr(sys, 'frozen', False):
@@ -25,34 +18,42 @@ def get_base_path():
     else:
         return os.path.dirname(os.path.abspath(__file__))
 
+
 app = Flask(__name__)
 CORS(app)
 
 # Configurazione logging
 log_queue = queue.Queue()
-# Modifica il percorso del log per scriverlo in una cartella scrivibile dall'utente
-# (sys._MEIPASS è spesso sola lettura, meglio usare la home utente o la cartella temp)
 log_path = os.path.join(os.path.expanduser('~'), 'app_logs.txt')
 
-# force=True e' necessario: importando scraper (in cima a questo file) viene
-# gia' configurato il root logger, quindi senza force questa chiamata sarebbe
-# un no-op e la FileHandler non verrebbe mai installata (app_logs.txt vuoto).
+# Windows: la console usa cp936, che non sa codificare i caratteri unicode che
+# arrivano dalle pagine NCBI (es. U+202F). Senza errors='replace' il logger
+# esplode con UnicodeEncodeError a ogni record e si perde il log.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors='replace')
+    except Exception:
+        pass
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler(log_path),
+        logging.FileHandler(log_path, encoding='utf-8'),
         logging.StreamHandler(sys.stdout)
     ],
     force=True
 )
 
+
 class QueueHandler(logging.Handler):
     def emit(self, record):
         log_queue.put(self.format(record))
 
+
 queue_handler = QueueHandler()
 logging.getLogger().addHandler(queue_handler)
+
 
 @app.route('/log', methods=['GET'])
 def get_logs():
@@ -61,6 +62,7 @@ def get_logs():
     while not log_queue.empty():
         logs.append(log_queue.get())
     return jsonify(logs)
+
 
 @app.route('/log/stream', methods=['GET'])
 def stream_logs():
@@ -74,89 +76,101 @@ def stream_logs():
                 break
     return app.response_class(generate_logs(), mimetype='text/event-stream')
 
+
 @app.route('/api/check_query', methods=['POST'])
 def check_query():
     try:
-        data = request.get_json()
+        data = request.get_json() or {}
         query = data.get('query')
+        raw_query = data.get('raw_query')
         apply_filters = data.get('apply_filters', False)
         filters = data.get('filters', {}) if apply_filters else None
-        
+        api_key = data.get('api_key')
+
         if not query:
             logging.error("Query is required")
             return jsonify({"status": "error", "message": "Query is required"}), 400
 
-        logging.info(f"📊 Checking query: {query} (Filters applied: {apply_filters})")
+        logging.info(f"Checking query: {query} (Filters applied: {apply_filters})")
 
-        # Il browser (imbarcato o di sistema) viene risolto da build_driver in scraper.py.
-        driver = build_driver()
-
-        try:
-            total_pages, series_count = search_total_pages_and_series_count(query, driver, filters)
-        finally:
-            # quit() anche in caso di errore, altrimenti ogni check fallito
-            # lascia in giro un processo Chrome orfano.
-            driver.quit()
+        res = check_query_with_spelling(query, filters=filters, api_key=api_key, raw_query=raw_query)
 
         return jsonify({
             "status": "success",
-            "total_pages": total_pages,
-            "series_count": series_count
+            "total_pages": res["total_pages"],
+            "series_count": res["series_count"],
+            "spelling_suggestion": res["spelling_suggestion"],
         })
 
     except Exception as e:
-        logging.error(f"❌ Error in check_query: {str(e)}")
+        logging.error(f"Error in check_query: {str(e)}")
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
 @app.route('/api/search', methods=['POST'])
 def search():
     try:
-        data = request.get_json()
+        data = request.get_json() or {}
         query = data.get('query')
-        email = data.get('email')
+        raw_query = data.get('raw_query')
+        email = (data.get('email') or DEFAULT_NCBI_EMAIL).strip()
         num_pages = data.get('num_pages', 2)
-        keywords = data.get('keywords', 'tumor,bladder')
-        m_s = data.get('m_s', 'Human,Mice')
-        file_type = data.get('file_type', 'excel')   
+        keywords = data.get('keywords', '')
+        m_s = data.get('m_s', '')
+        file_type = data.get('file_type', 'excel')
         mode = data.get('mode', 'normal')
         generate_file = data.get('generate_file', True)
         remove = data.get('remove', True)
         apply_filters = data.get('apply_filters', False)
         filters = data.get('filters', {}) if apply_filters else None
-        api_key = data.get('api_key')   # facoltativa: NCBI API key dell'utente
+        api_key = data.get('api_key')
 
-        if not query or not email:
-            logging.error("Query and email are required")
-            return jsonify({"status": "error", "message": "Query and email are required"}), 400   
+        if not query:
+            logging.error("Query is required")
+            return jsonify({"status": "error", "message": "Query is required"}), 400
 
-        logging.info(f"Starting search for query: {query} with email: {email}")
+        logging.info(f"Starting search for query: {query}")
         num_pages = int(num_pages) if num_pages else 2
-        
-        result = process_data(query, email, num_pages, keywords, m_s, file_type, mode, generate_file=generate_file, remove=remove, filters=filters, api_key=api_key)
-        
-        logging.info("Search completed successfully") 
+
+        result = process_data(
+            query,
+            email=email,
+            num_pages1=num_pages,
+            keyword1=keywords,
+            m_s=m_s,
+            file_type=file_type,
+            mode=mode,
+            generate_file=generate_file,
+            remove=remove,
+            filters=filters,
+            api_key=api_key,
+            raw_query=raw_query,
+        )
+
+        logging.info("Search completed successfully")
         return jsonify({
             "status": "success",
-            "df_scores": result.get("df_scores", result.get("df_scores_dict")),
+            "df_scores": result.get("df_scores", []),
             "pmid_list": result['pmid_list'],
             "gse_codes": result['gse_codes'],
             "dataframe": result["dataframe"],
             "file_path": result['file_path'],
-            "json_data": result["json_data"]
+            "json_data": result["json_data"],
+            "spelling_correction": result.get("spelling_correction"),
         })
     except Exception as e:
         logging.error(f"An error occurred: {str(e)}")
         return jsonify({"status": "error", "message": str(e)}), 500
 
+
 if __name__ == '__main__':
     # --- FIX PER WINDOWS + PYINSTALLER + FLASK ---
-    multiprocessing.freeze_support() 
+    multiprocessing.freeze_support()
     # ---------------------------------------------
-    
+
     try:
         port = 5000
-        logging.info(f"Ready to Run version 3.1.1")
+        logging.info("Ready to Run version 3.1.1")
         # debug=False è OBBLIGATORIO per PyInstaller (il reloader rompe l'app congelata)
         app.run(port=port, host='127.0.0.1', debug=False)
     except Exception as e:

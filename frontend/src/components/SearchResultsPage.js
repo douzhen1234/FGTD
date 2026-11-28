@@ -1,172 +1,244 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useMemo } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import * as XLSX from 'xlsx';
+
+const OBJECTIVE_SORT_METRICS = [
+  { key: 'Citations', label: 'Citations' },
+  { key: 'Samples', label: 'Samples' },
+  { key: 'Date', label: 'Date' },
+  { key: 'Assay_Type', label: 'Assay_Type' },
+  { key: 'Has_Raw_Data', label: 'Has_Raw_Data' },
+  { key: 'GPL', label: 'GPL' },
+  { key: 'Supplementary Files', label: 'Supplementary Files' },
+];
+
+const FIXED_COLUMNS = [
+  'PMID',
+  'Title',
+  'GSE',
+  'Assay_Type',
+  'Has_Raw_Data',
+  'Age_Info',
+  'Sample_Groups',
+  'Citations',
+  'Samples',
+  'Date',
+  'GPL',
+  'Platform',
+  'Supplementary Files',
+  'Organisms',
+  'Study_Type_Extracted',
+  'Summary',
+  'Series Matrix Link',
+  'SOFT formatted family file(s) Link',
+  'MINiML formatted family file(s) Link',
+  'BioProject link',
+  'Geo2R',
+  'Other link and GDV',
+  'SRA Run Selector',
+];
+
+function parseDateTimestamp(val) {
+  if (!val) return null;
+  const s = String(val).trim();
+  if (!s || s === 'Not found' || s === 'None') return null;
+  let iso = s;
+  if (/^\d{2}\/\d{2}\/\d{4}$/.test(s)) {
+    const [d, m, y] = s.split('/');
+    iso = `${y}-${m}-${d}`;
+  } else {
+    iso = s.replace(/\//g, '-');
+  }
+  const ts = Date.parse(iso);
+  return Number.isNaN(ts) ? null : ts;
+}
+
+function isEmptyPlaceholder(val) {
+  if (val === null || val === undefined) return true;
+  const s = String(val).trim();
+  return s === '' || s === 'Not found' || s === 'None' || s === 'N/A' || s === 'No' || s === 'No (no matrix)' || s === 'Matrix unavailable';
+}
+
+function compareObjectiveRows(rowA, rowB, sortKey, direction) {
+  const dir = direction === 'asc' ? 1 : -1;
+  const aRaw = rowA[sortKey];
+  const bRaw = rowB[sortKey];
+
+  if (sortKey === 'Citations' || sortKey === 'Samples') {
+    const aNum = Number(aRaw);
+    const bNum = Number(bRaw);
+    const aValid = !Number.isNaN(aNum);
+    const bValid = !Number.isNaN(bNum);
+    if (!aValid && !bValid) return 0;
+    if (!aValid) return 1;
+    if (!bValid) return -1;
+    return (aNum - bNum) * dir;
+  }
+
+  if (sortKey === 'Date') {
+    const aTs = parseDateTimestamp(aRaw);
+    const bTs = parseDateTimestamp(bRaw);
+    if (aTs === null && bTs === null) return 0;
+    if (aTs === null) return 1;
+    if (bTs === null) return -1;
+    return (aTs - bTs) * dir;
+  }
+
+  const aStr = aRaw === null || aRaw === undefined ? '' : String(aRaw).trim();
+  const bStr = bRaw === null || bRaw === undefined ? '' : String(bRaw).trim();
+  const aEmpty = isEmptyPlaceholder(aStr);
+  const bEmpty = isEmptyPlaceholder(bStr);
+  if (aEmpty && bEmpty) return 0;
+  if (aEmpty) return 1;
+  if (bEmpty) return -1;
+
+  return aStr.localeCompare(bStr, undefined, { numeric: true, sensitivity: 'base' }) * dir;
+}
+
+function assayBadgeColors(assay) {
+  const s = String(assay || '');
+  if (s === 'Bulk RNA-seq') return { bg: '#2563eb', fg: '#ffffff' };
+  if (s === 'scRNA-seq') return { bg: '#7c3aed', fg: '#ffffff' };
+  if (s === 'Microarray') return { bg: '#d97706', fg: '#ffffff' };
+  if (s.startsWith('Methylation')) return { bg: '#0891b2', fg: '#ffffff' };
+  if (s === 'miRNA-seq') return { bg: '#059669', fg: '#ffffff' };
+  if (s === 'ChIP/ATAC-seq') return { bg: '#db2777', fg: '#ffffff' };
+  return { bg: '#475569', fg: '#ffffff' };
+}
 
 function SearchResultsPage() {
   const location = useLocation();
   const navigate = useNavigate();
   const tableRef = useRef();
   const { results, isDarkMode, searchQuery, keywords, meshTerms, filters } = location.state || {};
-  
-  // State
+
   const [expandedSummaries, setExpandedSummaries] = useState(new Set());
   const [showAllRows, setShowAllRows] = useState(false);
-  const [showPMIDs, setShowPMIDs] = useState(false);
-  const [expandedRows, setExpandedRows] = useState(new Set());
   const [hoveredRow, setHoveredRow] = useState(null);
-  
-  // MODIFICA: Uso un Set per gestire multiple righe di score aperti contemporaneamente
-  const [openScoresRows, setOpenScoresRows] = useState(new Set());
+  const [sortConfig, setSortConfig] = useState({ key: 'Citations', direction: 'desc' });
 
-  // Helper per estrarre i dati dei punteggi (Spostato fuori dal render per essere riutilizzato)
-  const getScoreData = (row) => {
-    const dfScores = results?.df_scores || results?.df_scores_dict || [];
-    const keyGSE  = row['GSE'];
-    const keyPMID = row['Title/PMID'];
-    let match = null;
+  const rawDataframe = useMemo(() => (results && Array.isArray(results.dataframe) ? results.dataframe : []), [results]);
 
-    // Helper: estrae il codice GSE completo (es. "GSE12345") da una URL o stringa
-    const extractGSECode = (str) => {
-      if (!str) return null;
-      const m = String(str).match(/GSE\d+/i);
-      return m ? m[0].toUpperCase() : null;
-    };
+  const ORDERED_COLUMNS = useMemo(() => {
+    if (!rawDataframe.length) return FIXED_COLUMNS;
+    const allColumns = Object.keys(rawDataframe[0] || {});
+    const dynamicColumns = allColumns.filter((col) => !FIXED_COLUMNS.includes(col) && col !== 'Vector');
+    return [...FIXED_COLUMNS.filter((c) => allColumns.includes(c)), ...dynamicColumns];
+  }, [rawDataframe]);
 
-    // Helper: estrae il PMID numerico da una URL PubMed o stringa numerica
-    const extractPMIDCode = (str) => {
-      if (!str) return null;
-      // URL style: .../12345678 oppure solo numero
-      const m = String(str).match(/(\d{6,})/);
-      return m ? m[1] : null;
-    };
+  const sortedDataframe = useMemo(() => {
+    if (!rawDataframe.length || !sortConfig.key) return rawDataframe;
+    return [...rawDataframe].sort((a, b) => compareObjectiveRows(a, b, sortConfig.key, sortConfig.direction));
+  }, [rawDataframe, sortConfig]);
 
-    // 1. Match esatto sull'intera stringa GSE (caso più comune — df_scores usa la stessa URL)
-    if (keyGSE && dfScores.length) {
-      match = dfScores.find(d => d['GSE'] === keyGSE);
-    }
-
-    // 2. Match sul codice GSE estratto (es. "GSE12345") — confronto esatto, no substring
-    if (!match && keyGSE && dfScores.length) {
-      const gseCode = extractGSECode(keyGSE);
-      if (gseCode) {
-        match = dfScores.find(d => extractGSECode(d['GSE']) === gseCode);
+  const handleSort = (colKey) => {
+    setSortConfig((prev) => {
+      if (prev.key === colKey) {
+        return { key: colKey, direction: prev.direction === 'desc' ? 'asc' : 'desc' };
       }
-    }
-
-    // 3. Match sul PMID numerico estratto — confronto esatto, no substring
-    if (!match && keyPMID && dfScores.length) {
-      const pmidCode = extractPMIDCode(keyPMID);
-      if (pmidCode) {
-        match = dfScores.find(d => {
-          const dPmid = extractPMIDCode(d['Title/PMID']);
-          return dPmid && dPmid === pmidCode;
-        });
-      }
-    }
-
-    if (!match) {
-      // Fallback: cerca colonne di score direttamente nella riga della tabella
-      const possibleScores = {};
-      Object.keys(row).forEach(k => {
-        if (/score|relevance|R_raw|R_score|C_score|T_score|B_score|K_score|S_score/i.test(k)) {
-          possibleScores[k] = row[k];
-        }
-      });
-      return Object.keys(possibleScores).length
-        ? possibleScores
-        : { message: 'No detailed scores found.' };
-    }
-    return match;
+      const defaultDir = colKey === 'Citations' || colKey === 'Samples' || colKey === 'Date' || colKey === 'Has_Raw_Data' ? 'desc' : 'asc';
+      return { key: colKey, direction: defaultDir };
+    });
   };
 
   const handleNewAnalysis = () => {
     navigate('/', { state: { isDarkMode } });
   };
 
-  const handleContinueAnalysis = () => {
-    // 1. Espande tutte le righe e i summary
-    const allRowsIndices = Array.from(Array(results.dataframe.length).keys());
-    const allRowsSet = new Set(allRowsIndices);
-    
-    setExpandedSummaries(allRowsSet);
-    setShowAllRows(true);
-    
-    // MODIFICA: Espande anche tutti i sub-score
-    setOpenScoresRows(allRowsSet);
+  const handleExportExcel = () => {
+    if (!sortedDataframe.length) return;
+    const exportCols = ORDERED_COLUMNS.filter((c) => c !== 'Vector');
+    const sheetRows = [exportCols];
 
-    // Attende il rendering
+    sortedDataframe.forEach((row) => {
+      const vals = exportCols.map((col) => {
+        const raw = row[col];
+        if (col === 'Citations' || col === 'Samples') {
+          const n = Number(raw);
+          return Number.isNaN(n) ? 0 : n;
+        }
+        const strVal = raw === null || raw === undefined ? '' : String(raw).trim();
+        if (col === 'GSE' && /^GSE\d+$/i.test(strVal)) {
+          return {
+            t: 's',
+            v: strVal.toUpperCase(),
+            l: { Target: `https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=${strVal.toUpperCase()}` },
+          };
+        }
+        if (col === 'PMID' && /^\d+$/.test(strVal)) {
+          return {
+            t: 's',
+            v: strVal,
+            l: { Target: `https://pubmed.ncbi.nlm.nih.gov/${strVal}` },
+          };
+        }
+        if (col === 'BioProject link' && /^PRJ[A-Z0-9]+$/i.test(strVal)) {
+          return {
+            t: 's',
+            v: strVal,
+            l: { Target: `https://www.ncbi.nlm.nih.gov/bioproject/${strVal}` },
+          };
+        }
+        if (strVal.startsWith('http')) {
+          return {
+            t: 's',
+            v: strVal,
+            l: { Target: strVal },
+          };
+        }
+        return strVal;
+      });
+      sheetRows.push(vals);
+    });
+
+    const ws = XLSX.utils.aoa_to_sheet(sheetRows);
+    if (ws['!ref']) {
+      ws['!autofilter'] = { ref: ws['!ref'] };
+    }
+    ws['!cols'] = exportCols.map((col) => {
+      if (col === 'Title' || col === 'Summary' || col === 'Platform') return { wch: 42 };
+      if (col === 'Sample_Groups' || col === 'Age_Info') return { wch: 32 };
+      if (col === 'Citations' || col === 'Samples' || col === 'Date' || col === 'PMID' || col === 'GSE') return { wch: 14 };
+      if (col === 'Assay_Type' || col === 'Has_Raw_Data') return { wch: 16 };
+      if (col === 'GPL' || col === 'Supplementary Files') return { wch: 22 };
+      return { wch: 20 };
+    });
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'GEO Datasets');
+    XLSX.writeFile(wb, 'fgtd_results_sorted.xlsx');
+  };
+
+  const handleContinueAnalysis = () => {
+    const allRowsIndices = Array.from(Array(sortedDataframe.length).keys());
+    setExpandedSummaries(new Set(allRowsIndices));
+    setShowAllRows(true);
+
     setTimeout(() => {
       const tableElement = tableRef.current;
-      
       if (!tableElement) {
         console.error('Table reference is invalid or table is not rendered.');
         return;
       }
 
-      // --- INIZIO PULIZIA HTML ---
-      // 1. Clona la tabella per non modificare quella a schermo
       const tableClone = tableElement.cloneNode(true);
-
-      // 2. Trova tutti i bottoni marcati come "no-export-btn" e rimuovili dal clone
-      const buttonsToRemove = tableClone.querySelectorAll('.no-export-btn');
-      buttonsToRemove.forEach(btn => btn.remove());
-
-      // 3. Ottieni l'HTML pulito
+      tableClone.querySelectorAll('.no-export-btn').forEach((btn) => btn.remove());
       const tableHTML = tableClone.outerHTML;
-      // --- FINE PULIZIA HTML ---
 
-      navigate('/analysis', { state: { tableHTML, rawData: results.dataframe, isDarkMode } });
-    }, 100); // Leggero incremento del timeout per sicurezza rendering
+      navigate('/analysis', { state: { tableHTML, rawData: sortedDataframe, isDarkMode } });
+    }, 100);
   };
 
   if (!results || !results.dataframe) {
-    return <div>No results to display.</div>;
+    return <div style={{ padding: '24px' }}>No results to display.</div>;
   }
 
-  // --- DEFINIZIONE COLONNE ---
-  const FIXED_COLUMNS = [
-    'Title/PMID', 'GSE', 'Date', 'Platform', 'Organisms',
-    'Instrument_1', 'Instrument_2', 'Instrument_3', 'Summary',
-    'Series Matrix Link', 'SOFT formatted family file(s) Link',
-    'MINiML formatted family file(s) Link', 'BioProject link',
-    'Geo2R', 'Other link and GDV', 'SRA Run Selector',
-    'Samples_1', "Samples_2", "Samples_3", 'Samples_Count',
-    "Citations_Count", "Relevance_Display", "Study_Type_Extracted"
-  ];
-
-  const allColumns = Object.keys(results.dataframe[0] || {});
-  const dynamicColumns = allColumns.filter((col) => !FIXED_COLUMNS.includes(col) && col !== 'Vector');
-  const uniqueColumns = [...FIXED_COLUMNS];
-  const addedSamples = new Set();
-
-  dynamicColumns.forEach((col) => {
-    if (col.startsWith('Sample_')) {
-      if (!addedSamples.has(col)) {
-        uniqueColumns.push(col);
-        addedSamples.add(col);
-      }
-    } else if (col === 'Sample_Count') {
-      if (!uniqueColumns.includes('Sample_Count')) {
-        uniqueColumns.push(col);
-      }
-    } else {
-      uniqueColumns.push(col);
-    }
-  });
-
-  const ORDERED_COLUMNS = uniqueColumns;
-
-// --- HELPERS ---
   const truncateText = (text, maxLength = 80) => {
-    // 1. Se il testo è vuoto, null o undefined, restituiamo stringa vuota
     if (text === null || text === undefined) return '';
-    
-    // 2. FORZIAMO la conversione in stringa (salva il codice se arriva un numero come 0 o 1)
     const strText = String(text);
-    
-    // 3. Ora possiamo usare .length e .slice in totale sicurezza
     if (strText.length <= maxLength) return strText;
     return strText.slice(0, maxLength) + '...';
   };
+
   const toggleSummaryExpand = (rowIndex) => {
     setExpandedSummaries((prev) => {
       const newSet = new Set(prev);
@@ -176,48 +248,20 @@ function SearchResultsPage() {
     });
   };
 
-  const toggleRowExpand = (rowIndex) => {
-    const newExpanded = new Set(expandedRows);
-    if (newExpanded.has(rowIndex)) newExpanded.delete(rowIndex);
-    else newExpanded.add(rowIndex);
-    setExpandedRows(newExpanded);
-  };
-
-  // Funzione toggle per i sub-score (ora gestisce il Set)
-  const toggleSubScores = (rowIndex) => {
-    setOpenScoresRows((prev) => {
-      const newSet = new Set(prev);
-      if (newSet.has(rowIndex)) newSet.delete(rowIndex);
-      else newSet.add(rowIndex);
-      return newSet;
-    });
-  };
-
   const shortenLink = (url) => {
     if (url.includes('pubmed.ncbi.nlm.nih.gov')) return url.split('/').pop();
-    if (url.includes('geo/query/acc.cgi?acc=GSE')) return url.split('=').pop();
-    if (url.includes('geo/query/acc.cgi?acc=GSM')) return url.split('=').pop();
-    if (url.includes('geo/query/acc.cgi?acc=GPL')) return url.split('=').pop().toLowerCase();
+    if (url.includes('geo/query/acc.cgi?acc=')) return url.split('=').pop();
     if (url.includes('ftp.ncbi.nlm.nih.gov/geo/series/')) {
       const match = url.match(/GSE\d+\/(matrix|soft|miniml)/);
       return match ? match[0] : url;
     }
     if (url.includes('bioproject/')) return url.split('/').pop();
     if (url.includes('geo2r/?acc=')) return `geo2r/${url.split('=').pop()}`;
-    if (url.includes('other link')) return 'Other Link';
+    if (url.includes('geo/download/?acc=')) return `download/${url.split('=').pop()}`;
     if (url.includes('ncbi.nlm.nih.gov/Traces/study')) return 'SRA Run Selector';
     return url;
   };
 
-  const formatScore = (val) => {
-    const num = parseFloat(val);
-    if (!isNaN(num)) {
-      return num.toFixed(4);
-    }
-    return val;
-  };
-
-  // --- STILI GLOBALI / TEMI ---
   const theme = {
     bg: isDarkMode ? '#121212' : '#f0f4f8',
     cardBg: isDarkMode ? '#1f1f1f' : '#ffffff',
@@ -228,9 +272,8 @@ function SearchResultsPage() {
     border: isDarkMode ? '#333333' : '#e2e8f0',
     tableHeaderBg: isDarkMode ? '#000000' : '#e2e8f0',
     tableRowEven: isDarkMode ? '#1f1f1f' : '#ffffff',
-    tableRowOdd: isDarkMode ? '#333333' : '#f7fafc',
-    tableRowHover: isDarkMode ? '#4a5568' : '#edf2f7',
-    subScoreBg: isDarkMode ? '#0f172a' : '#f8fafc',
+    tableRowOdd: isDarkMode ? '#2a2a2a' : '#f7fafc',
+    tableRowHover: isDarkMode ? '#3a4a5e' : '#edf2f7',
   };
 
   const containerStyle = {
@@ -238,30 +281,18 @@ function SearchResultsPage() {
     background: theme.bg,
     color: theme.text,
     minHeight: '100vh',
-    padding: '20px',
-    transition: 'all 0.3s ease-in-out',
-  };
-
-  const cardStyle = {
-    flex: 1,
-    backgroundColor: theme.cardBg,
-    padding: '24px',
-    borderRadius: '8px',
-    boxShadow: isDarkMode
-      ? '0 10px 15px -3px rgba(255, 255, 255, 0.1), 0 4px 6px -2px rgba(255, 255, 255, 0.05)'
-      : '0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05)',
-    transition: 'background-color 0.3s',
+    padding: '12px 16px',
+    transition: 'all 0.2s ease-in-out',
   };
 
   const buttonStyle = {
     backgroundColor: theme.primaryLight,
     color: '#ffffff',
     border: 'none',
-    padding: '10px 20px',
+    padding: '8px 16px',
     borderRadius: '4px',
     cursor: 'pointer',
-    boxShadow: '0 4px 6px rgba(0,0,0,0.1)',
-    transition: 'background-color 0.3s, transform 0.2s',
+    boxShadow: '0 2px 4px rgba(0,0,0,0.1)',
   };
 
   const linkButtonStyle = {
@@ -269,363 +300,352 @@ function SearchResultsPage() {
     border: 'none',
     color: theme.primaryLight,
     cursor: 'pointer',
-    marginTop: '10px',
     textDecoration: 'underline',
-    fontSize: '14px',
+    fontSize: '12px',
   };
 
   const cellStyle = {
-    padding: '0px 10px',
-    border: `3px solid ${theme.border}`,
-    color: isDarkMode ? '#ffffff' : '#4a5568',
-    maxWidth: '500px',
+    padding: '9px 10px',
+    border: `1px solid ${theme.border}`,
+    color: isDarkMode ? '#ffffff' : '#334155',
+    maxWidth: '400px',
     overflowWrap: 'break-word',
     verticalAlign: 'top',
-    paddingTop: '12px',
-    paddingBottom: '12px',
+    fontSize: '13px',
   };
 
-  // --- RENDER FUNCTIONS ---
-  
-  const renderValue = (val) => {
+  const renderValue = (val, colName) => {
+    if (val === null || val === undefined || val === '') {
+      return <span style={{ color: theme.textSecondary }}>-</span>;
+    }
+    const strVal = String(val).trim();
+
+    if (colName === 'GSE' && /^GSE\d+$/i.test(strVal)) {
+      const code = strVal.toUpperCase();
+      return (
+        <a href={`https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=${code}`} target="_blank" rel="noopener noreferrer" style={{ color: theme.primary, fontWeight: '600' }}>
+          {code}
+        </a>
+      );
+    }
+
+    if (colName === 'PMID') {
+      if (!/^\d+$/.test(strVal)) return <span style={{ color: theme.textSecondary }}>-</span>;
+      return (
+        <a href={`https://pubmed.ncbi.nlm.nih.gov/${strVal}`} target="_blank" rel="noopener noreferrer" style={{ color: theme.primary, fontWeight: '600' }}>
+          {strVal}
+        </a>
+      );
+    }
+
+    if (colName === 'BioProject link' && /^PRJ[A-Z0-9]+$/i.test(strVal)) {
+      return (
+        <a href={`https://www.ncbi.nlm.nih.gov/bioproject/${strVal}`} target="_blank" rel="noopener noreferrer" style={{ color: theme.primary }}>
+          {strVal}
+        </a>
+      );
+    }
+
+    if (colName === 'Assay_Type') {
+      const { bg, fg } = assayBadgeColors(strVal);
+      return (
+        <span style={{ display: 'inline-block', padding: '2px 8px', borderRadius: '10px', backgroundColor: bg, color: fg, fontSize: '12px', fontWeight: '600', whiteSpace: 'nowrap' }}>
+          {strVal}
+        </span>
+      );
+    }
+
+    if (colName === 'Has_Raw_Data') {
+      const yes = strVal === 'Yes';
+      return (
+        <span
+          style={{
+            display: 'inline-block',
+            padding: '2px 8px',
+            borderRadius: '10px',
+            backgroundColor: yes ? '#16a34a' : isDarkMode ? '#334155' : '#e2e8f0',
+            color: yes ? '#ffffff' : theme.textSecondary,
+            fontSize: '12px',
+            fontWeight: '600',
+          }}
+        >
+          {strVal}
+        </span>
+      );
+    }
+
+    if (colName === 'Age_Info') {
+      const hasNumeric = strVal.startsWith('Yes (');
+      return (
+        <span style={{ fontWeight: hasNumeric ? '600' : '400', color: hasNumeric ? (isDarkMode ? '#60a5fa' : '#1d4ed8') : 'inherit' }}>
+          {strVal}
+        </span>
+      );
+    }
+
     if (typeof val === 'string' && val.startsWith('http')) {
       return (
-        <a
-          href={val}
-          target="_blank"
-          rel="noopener noreferrer"
-          style={{ color: theme.primary }}
-        >
+        <a href={val} target="_blank" rel="noopener noreferrer" style={{ color: theme.primary }}>
           {shortenLink(val)}
         </a>
       );
     }
-    return val;
+
+    if (colName === 'Citations' || colName === 'Samples') {
+      return <span style={{ fontWeight: '600', fontVariantNumeric: 'tabular-nums' }}>{val}</span>;
+    }
+
+    return strVal;
   };
+
+  const visibleRows = sortedDataframe.slice(0, showAllRows ? sortedDataframe.length : 25);
 
   return (
     <div style={containerStyle}>
-      {/* Header */}
+      {/* Compact Header */}
       <div
         style={{
           backgroundColor: theme.cardBg,
-          boxShadow: '0 4px 6px rgba(0, 0, 0, 0.1)',
-          padding: '0 24px',
+          boxShadow: '0 2px 4px rgba(0, 0, 0, 0.08)',
+          padding: '10px 20px',
           maxWidth: '1880px',
-          margin: '0 auto',
-          height: '80px',
+          margin: '0 auto 12px auto',
+          borderRadius: '8px',
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '10px',
         }}
       >
-        <h1 style={{ fontSize: '32px', fontWeight: 'bold', color: theme.textSecondary, marginBottom: '18px' }}>
-          <span style={{ color: theme.text }}>Results</span>{' '}
-          <span style={{ color: theme.primaryLight }}>Overview</span>
-        </h1>
-      </div>
-
-      {/* Main Content Area */}
-      <div style={{ flexGrow: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '24px' }}>
-        <div style={{ width: '100%', maxWidth: '1800px', backgroundColor: theme.cardBg, borderRadius: '8px', boxShadow: cardStyle.boxShadow, padding: '32px' }}>
-          
-          <h1 style={{ fontSize: '30px', fontWeight: 'bold', color: theme.textSecondary, marginBottom: '24px' }}>
-            <span style={{ color: theme.text }}>From Geo To</span>{' '}
-            <span style={{ color: theme.primaryLight }}>Dataset</span>
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: '12px' }}>
+          <h1 style={{ fontSize: '22px', fontWeight: 'bold', margin: 0 }}>
+            <span style={{ color: theme.text }}>Results</span>{' '}
+            <span style={{ color: theme.primaryLight }}>Overview</span>
           </h1>
-          <p style={{ fontSize: '16px', color: theme.text, marginBottom: '32px' }}>
-            Your search results are ready. The scientific information collected from PubMed and GEO have been organized in a tabular format.
-          </p>
+          <span style={{ fontSize: '14px', fontWeight: '600', color: theme.textSecondary }}>
+            Total Series Retrieved: {sortedDataframe.length}
+          </span>
+        </div>
 
-          {/* Search Summary Box */}
-          <div style={{ marginBottom: '32px' }}>
-            <h2 style={{ fontSize: '24px', fontWeight: '600', color: theme.textSecondary, marginBottom: '16px' }}>
-              <span style={{ color: theme.text }}>Search</span>{' '}
-              <span style={{ color: theme.primaryLight }}>Summary</span>
-            </h2>
-            <div style={{ backgroundColor: theme.cardBg, padding: '24px', borderRadius: '8px', boxShadow: '0 4px 6px rgba(0, 0, 0, 0.1)', border: `1px solid ${theme.border}` }}>
-              <p style={{ marginBottom: '8px' }}><strong>Query:</strong> {searchQuery || 'N/A'}</p>
-              <p style={{ marginBottom: '8px' }}><strong>Keywords:</strong> {keywords || 'N/A'}</p>
-              <p><strong>MeSH Terms:</strong> {meshTerms || 'N/A'}</p>
-              {filters && Object.keys(filters).length > 0 && (
-                <div style={{ marginTop: '20px' }}>
-                  <h3 style={{ fontSize: '20px', fontWeight: '600', color: theme.textSecondary, marginBottom: '16px' }}>
-                    <span style={{ color: theme.text }}>Applied</span> <span style={{ color: theme.primaryLight }}>Filters</span>
-                  </h3>
-                  <ul style={{ paddingLeft: '20px' }}>
-                    {filters.organism && <li><strong>Organism(s):</strong> {filters.organism.join(', ')}</li>}
-                    {filters.study_type && <li><strong>Study Type(s):</strong> {filters.study_type.join(', ')}</li>}
-                    {filters.subset_type && <li><strong>Subset Type(s):</strong> {filters.subset_type.join(', ')}</li>}
-                    {filters.supp_file && <li><strong>Supplementary File(s):</strong> {filters.supp_file.join(', ')}</li>}
-                    {filters.attribute_name && <li><strong>Attribute(s):</strong> {filters.attribute_name.join(', ')}</li>}
-                    {filters.date_range && (
-                      <li><strong>Date Range:</strong> {filters.date_range[0].join('-')} → {filters.date_range[1].join('-')}</li>
-                    )}
-                  </ul>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Table Area */}
-          <div style={{ marginBottom: '20px' }}>
-            <h2 style={{ fontSize: '24px', fontWeight: '600', color: theme.textSecondary, marginBottom: '10px' }}>
-              <span style={{ color: theme.text }}>Dataset</span>{' '}
-              <span style={{ color: theme.primaryLight }}>Preview</span>
-            </h2>
-            
-            <div style={{ overflowX: 'auto', maxHeight: '900px', scrollbarGutter: 'stable', borderRadius: '8px', backgroundColor: theme.border, boxShadow: '0 4px 6px rgba(0, 0, 0, 0.1)' }}>
-              <table ref={tableRef} style={{ width: '100%', borderCollapse: 'collapse' }}>
-                <thead style={{ backgroundColor: theme.tableHeaderBg, position: 'sticky', top: 0, zIndex: 10 }}>
-                  <tr>
-                    {ORDERED_COLUMNS.map((colName, idx) => (
-                      <th key={idx} style={{ border: `3px solid ${isDarkMode ? '#ffffff' : '#000000'}`, padding: '10px', textAlign: 'left', color: isDarkMode ? '#ffffff' : '#000000', whiteSpace: 'nowrap' }}>
-                        {colName === 'Relevance_Display' ? 'Relevance Score' : colName}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-
-                <tbody>
-                  {results.dataframe
-                    .slice(0, showAllRows ? results.dataframe.length : 5)
-                    .map((row, rowIndex) => {
-                      const isExpanded = expandedRows.has(rowIndex);
-                      const isSummaryExpanded = expandedSummaries.has(rowIndex);
-                      
-                      const isEven = rowIndex % 2 === 0;
-                      const rowBg = hoveredRow === rowIndex ? theme.tableRowHover : (isEven ? theme.tableRowEven : theme.tableRowOdd);
-
-                      return (
-                        <tr
-                          key={rowIndex}
-                          style={{ backgroundColor: rowBg, transition: 'background-color 0.2s ease-in-out' }}
-                          onMouseEnter={() => setHoveredRow(rowIndex)}
-                          onMouseLeave={() => setHoveredRow(null)}
-                        >
-                          {ORDERED_COLUMNS.map((colName, colIndex) => {
-                            const val = row[colName] || 0;
-
-                            // 1. Colonna Title/PMID
-                            if (colName === 'Title/PMID') {
-                              if (colName) {
-                                const pmidLink = val;
-                                const isLink = typeof pmidLink === 'string' && pmidLink.startsWith('http');
-                                const isPMID = isLink && pmidLink.includes('pubmed.ncbi.nlm.nih.gov');
-                                const title = isPMID ? `PMID:${pmidLink.split('/').pop()}` : truncateText(pmidLink, 200);
-
-                                return (
-                                  <td key={colIndex} style={cellStyle}>
-                                    {isLink ? (
-                                      <a href={pmidLink} target="_blank" rel="noopener noreferrer" style={{ color: theme.primary, fontWeight: '500' }}>
-                                        {title}
-                                      </a>
-                                    ) : (
-                                      title
-                                    )}
-                                  </td>
-                                );
-                              } else {
-                                const displayText = isExpanded ? val : truncateText(val, 30);
-                                return (
-                                  <td key={colIndex} style={cellStyle}>
-                                    {displayText}
-                                    {val.length > 30 && (
-                                      <button onClick={() => toggleRowExpand(rowIndex)} style={{ ...linkButtonStyle, marginLeft: '5px' }}>
-                                        {isExpanded ? 'Show Less' : 'Show More'}
-                                      </button>
-                                    )}
-                                  </td>
-                                );
-                              }
-                            }
-
-                            // 2. Colonna Summary
-                            if (colName === 'Summary') {
-                              const displayText = isSummaryExpanded ? val : truncateText(val, 50);
-                              return (
-                                <td key={colIndex} style={cellStyle}>
-                                  {displayText}
-                                  {val.length > 50 && (
-                                    <button onClick={() => toggleSummaryExpand(rowIndex)} style={{ ...linkButtonStyle, marginLeft: '5px' }}>
-                                      {isSummaryExpanded ? 'Show Less' : 'Show More'}
-                                    </button>
-                                  )}
-                                </td>
-                              );
-                            }
-
-                            // 3. Colonna Relevance_Display
-                            if (colName === 'Relevance_Display') {
-                              const displayVal = formatScore(val || 0);
-                              const isOpen = openScoresRows.has(rowIndex);
-                              
-                              // Calcola i dati solo se necessario (quando aperto)
-                              const openScoresData = isOpen ? getScoreData(row) : null;
-
-                              return (
-                                <td key={colIndex} style={cellStyle}>
-                                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '8px' }}>
-                                    
-                                    <span style={{fontWeight: 'bold', fontSize: '1.1em'}}>{displayVal}</span>
-                                    
-                                    {/* MODIFICA: Aggiunta className="no-export-btn" */}
-                                    <button
-                                      className="no-export-btn"
-                                      onClick={() => toggleSubScores(rowIndex)}
-                                      style={{
-                                        ...linkButtonStyle,
-                                        margin: 0,
-                                        padding: 0,
-                                        display: 'flex',
-                                        alignItems: 'center',
-                                        gap: '4px',
-                                        fontSize: '13px'
-                                      }}
-                                    >
-                                      {isOpen ? 'hide details' : 'show sub_scores'}
-                                      <span style={{ fontSize: '10px' }}>{isOpen ? '▲' : '▼'}</span>
-                                    </button>
-
-                                    {isOpen && openScoresData && (
-                                      <div style={{
-                                        marginTop: '10px',
-                                        width: '100%',
-                                        minWidth: '300px', // MODIFICA: Box più largo
-                                        backgroundColor: theme.subScoreBg,
-                                        border: `1px solid ${isDarkMode ? '#374151' : '#cbd5e1'}`,
-                                        borderRadius: '6px',
-                                        padding: '12px',
-                                        boxShadow: '0 2px 4px rgba(0,0,0,0.05)',
-                                        animation: 'fadeIn 0.2s ease-in-out'
-                                      }}>
-                                        {typeof openScoresData === 'object' ? (
-                                          <div style={{
-                                            display: 'grid',
-                                            gridTemplateColumns: '1fr auto',
-                                            columnGap: '16px',
-                                            rowGap: '8px',
-                                            fontSize: '13px'
-                                          }}>
-                                            {/* Filtra e rinomina solo T e B Score */}
-                                            {Object.entries(openScoresData).map(([k, v]) => {
-                                              let label = null;
-                                              if (k.includes('T_score') || k === 'T') {
-                                                label = 't (textual_score)';
-                                              } else if (k.includes('B_score') || k === 'B') {
-                                                label = 'B (Bibliographic score)';
-                                              }
-
-                                              if (!label) return null;
-
-                                              return (
-                                                <React.Fragment key={k}>
-                                                  <div style={{
-                                                    color: theme.textSecondary,
-                                                    fontWeight: '600',
-                                                    textTransform: 'uppercase',
-                                                    fontSize: '11px',
-                                                    letterSpacing: '0.5px',
-                                                    alignSelf: 'center'
-                                                  }}>
-                                                    {label}
-                                                  </div>
-                                                  <div style={{
-                                                    color: theme.primary,
-                                                    fontFamily: 'monospace',
-                                                    fontWeight: '700',
-                                                    textAlign: 'right'
-                                                  }}>
-                                                    {formatScore(v)}
-                                                  </div>
-                                                </React.Fragment>
-                                              );
-                                            })}
-                                          </div>
-                                        ) : (
-                                          <div style={{ fontSize: '13px', fontStyle: 'italic' }}>
-                                            {String(openScoresData)}
-                                          </div>
-                                        )}
-                                      </div>
-                                    )}
-                                  </div>
-                                </td>
-                              );
-                            }
-
-                            // 4. Default render per altre colonne
-                            return (
-                              <td key={colIndex} style={cellStyle}>
-                                {renderValue(val)}
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      );
-                    })}
-                </tbody>
-              </table>
-            </div>
-
-            {/* Footer Buttons for Table */}
-            <div style={{ display: 'flex', alignItems: 'center', marginTop: '16px' }}>
-              {results.dataframe.length > 5 && (
-                <button
-                  onClick={() => setShowAllRows(!showAllRows)}
-                  style={{
-                    ...buttonStyle,
-                    backgroundColor: 'transparent',
-                    border: `1px solid ${theme.primary}`,
-                    color: theme.primary,
-                  }}
-                >
-                  {showAllRows ? 'Show Less' : 'Show All Rows'}
-                </button>
-              )}
-              
-              <button
-                onClick={handleContinueAnalysis}
-                style={{
-                  ...buttonStyle,
-                  backgroundColor: isDarkMode ? '#ff4500' : '#e53935',
-                  marginLeft: 'auto',
-                }}
-              >
-                Continue Analysis
-              </button>
-            </div>
-          </div>
-
-          {/* Download Notification */}
-          {results.file_path && (
-            <div
-              style={{
-                backgroundColor: isDarkMode ? 'rgba(30, 58, 138, 0.4)' : '#e3f2fd',
-                borderLeft: `4px solid ${isDarkMode ? '#3b82f6' : '#2196f3'}`,
-                padding: '16px',
-                marginBottom: '20px',
-                borderRadius: '4px',
-              }}
-            >
-              <p style={{ color: theme.text, margin: 0 }}>
-                <strong>Automatic Download:</strong> if enabled, file found at ({results.file_path}); You can download the filtered table on the next page.
-              </p>
-            </div>
-          )}
-
-          <button onClick={handleNewAnalysis} style={{ ...buttonStyle, backgroundColor: '#fbbf24', color: '#1e293b' }}>
+        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+          <button onClick={handleNewAnalysis} style={{ ...buttonStyle, backgroundColor: '#fbbf24', color: '#1e293b', fontWeight: '600', fontSize: '13px' }}>
             New Analysis
+          </button>
+          <button onClick={handleExportExcel} disabled={!sortedDataframe.length} style={{ ...buttonStyle, backgroundColor: '#16a34a', fontWeight: '600', fontSize: '13px' }}>
+            Export Excel (.xlsx)
+          </button>
+          <button onClick={handleContinueAnalysis} style={{ ...buttonStyle, backgroundColor: isDarkMode ? '#ff4500' : '#e53935', fontWeight: '600', fontSize: '13px' }}>
+            Continue Analysis
           </button>
         </div>
       </div>
 
-      <style>{`
-        @keyframes fadeIn {
-          from { opacity: 0; transform: translateY(-5px); }
-          to { opacity: 1; transform: translateY(0); }
-        }
-      `}</style>
+      {/* Main Content Card */}
+      <div style={{ maxWidth: '1880px', margin: '0 auto', backgroundColor: theme.cardBg, borderRadius: '8px', boxShadow: '0 4px 10px rgba(0, 0, 0, 0.08)', padding: '16px 20px' }}>
+        {results.spelling_correction?.applied && (
+          <div
+            style={{
+              backgroundColor: isDarkMode ? '#422006' : '#fef3c7',
+              border: '1px solid #f59e0b',
+              color: isDarkMode ? '#fde68a' : '#92400e',
+              padding: '8px 14px',
+              borderRadius: '6px',
+              marginBottom: '12px',
+              fontSize: '13px',
+            }}
+          >
+            <strong>NCBI eSpell Auto-Correction:</strong> Detected typo in <code>{results.spelling_correction.original}</code> and searched using <code>{results.spelling_correction.corrected}</code> instead.
+          </div>
+        )}
+        {/* Compact Search Summary Strip */}
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: '16px',
+            alignItems: 'center',
+            backgroundColor: isDarkMode ? '#182230' : '#f8fafc',
+            padding: '10px 14px',
+            borderRadius: '6px',
+            border: `1px solid ${theme.border}`,
+            marginBottom: '12px',
+            fontSize: '13px',
+          }}
+        >
+          <span><strong>Query:</strong> {searchQuery || 'N/A'}</span>
+          <span><strong>Keywords:</strong> {keywords || 'None'}</span>
+          <span><strong>MeSH:</strong> {meshTerms || 'None'}</span>
+          {filters && filters.organism && <span><strong>Organism:</strong> {filters.organism.join(', ')}</span>}
+          {results.file_path && results.file_path !== 'No file generated' && (
+            <span style={{ marginLeft: 'auto', color: theme.primary }}>
+              <strong>Backend Saved:</strong> <code>{results.file_path}</code>
+            </span>
+          )}
+        </div>
+
+        {/* Objective Metric Sort Toolbar */}
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            gap: '8px',
+            marginBottom: '12px',
+            padding: '8px 12px',
+            backgroundColor: isDarkMode ? '#182230' : '#f8fafc',
+            borderRadius: '6px',
+            border: `1px solid ${theme.border}`,
+          }}
+        >
+          <strong style={{ fontSize: '13px', marginRight: '4px' }}>Sort by:</strong>
+          {OBJECTIVE_SORT_METRICS.map((m) => {
+            const active = sortConfig.key === m.key;
+            const arrow = active ? (sortConfig.direction === 'asc' ? '↑' : '↓') : '↕';
+            return (
+              <button
+                key={m.key}
+                type="button"
+                onClick={() => handleSort(m.key)}
+                style={{
+                  padding: '5px 10px',
+                  borderRadius: '4px',
+                  border: `1px solid ${active ? theme.primary : theme.border}`,
+                  backgroundColor: active ? theme.primary : theme.cardBg,
+                  color: active ? '#ffffff' : theme.text,
+                  fontWeight: active ? '600' : '500',
+                  fontSize: '12px',
+                  cursor: 'pointer',
+                }}
+              >
+                {m.label} {arrow}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Table */}
+        <div
+          style={{
+            overflowX: 'auto',
+            maxHeight: '760px',
+            scrollbarGutter: 'stable',
+            borderRadius: '6px',
+            border: `1px solid ${theme.border}`,
+          }}
+        >
+          <table ref={tableRef} style={{ width: '100%', borderCollapse: 'collapse' }}>
+            <thead style={{ backgroundColor: theme.tableHeaderBg, position: 'sticky', top: 0, zIndex: 10 }}>
+              <tr>
+                {ORDERED_COLUMNS.map((colName, idx) => {
+                  const active = sortConfig.key === colName;
+                  const indicator = active ? (sortConfig.direction === 'asc' ? ' ▲' : ' ▼') : ' ⇅';
+                  return (
+                    <th
+                      key={idx}
+                      onClick={() => handleSort(colName)}
+                      title={`Click to sort by ${colName}`}
+                      style={{
+                        border: `1px solid ${isDarkMode ? '#475569' : '#cbd5e1'}`,
+                        padding: '9px 10px',
+                        textAlign: 'left',
+                        color: active ? theme.primary : isDarkMode ? '#ffffff' : '#0f172a',
+                        whiteSpace: 'nowrap',
+                        cursor: 'pointer',
+                        userSelect: 'none',
+                        fontSize: '13px',
+                      }}
+                    >
+                      {colName}
+                      <span className="no-export-btn" style={{ fontSize: '11px', opacity: active ? 1 : 0.45 }}>
+                        {indicator}
+                      </span>
+                    </th>
+                  );
+                })}
+              </tr>
+            </thead>
+
+            <tbody>
+              {visibleRows.map((row, rowIndex) => {
+                const isSummaryExpanded = expandedSummaries.has(rowIndex);
+                const isEven = rowIndex % 2 === 0;
+                const rowBg =
+                  hoveredRow === rowIndex
+                    ? theme.tableRowHover
+                    : isEven
+                    ? theme.tableRowEven
+                    : theme.tableRowOdd;
+
+                return (
+                  <tr
+                    key={row.GSE || rowIndex}
+                    style={{ backgroundColor: rowBg, transition: 'background-color 0.15s ease-in-out' }}
+                    onMouseEnter={() => setHoveredRow(rowIndex)}
+                    onMouseLeave={() => setHoveredRow(null)}
+                  >
+                    {ORDERED_COLUMNS.map((colName, colIndex) => {
+                      const val = row[colName];
+
+                      if (colName === 'Title') {
+                        return (
+                          <td key={colIndex} style={{ ...cellStyle, fontWeight: '500', color: theme.text, minWidth: '240px' }}>
+                            {truncateText(val, 180) || '-'}
+                          </td>
+                        );
+                      }
+
+                      if (colName === 'Summary') {
+                        const summaryStr = val ? String(val) : '';
+                        const displayText = isSummaryExpanded ? summaryStr : truncateText(summaryStr, 70);
+                        return (
+                          <td key={colIndex} style={{ ...cellStyle, minWidth: '240px' }}>
+                            {displayText || '-'}
+                            {summaryStr.length > 70 && (
+                              <button
+                                type="button"
+                                className="no-export-btn"
+                                onClick={() => toggleSummaryExpand(rowIndex)}
+                                style={{ ...linkButtonStyle, marginLeft: '5px' }}
+                              >
+                                {isSummaryExpanded ? 'Show Less' : 'Show More'}
+                              </button>
+                            )}
+                          </td>
+                        );
+                      }
+
+                      return (
+                        <td key={colIndex} style={cellStyle}>
+                          {renderValue(val, colName)}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Bottom Pagination Toggle */}
+        {sortedDataframe.length > 25 && (
+          <div style={{ display: 'flex', alignItems: 'center', marginTop: '12px' }}>
+            <button
+              onClick={() => setShowAllRows(!showAllRows)}
+              style={{
+                ...buttonStyle,
+                backgroundColor: 'transparent',
+                border: `1px solid ${theme.primary}`,
+                color: theme.primary,
+                fontSize: '13px',
+              }}
+            >
+              {showAllRows ? 'Show First 25 Rows' : `Show All ${sortedDataframe.length} Rows`}
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

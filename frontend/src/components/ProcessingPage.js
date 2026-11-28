@@ -3,38 +3,29 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 
 const ProcessingPage = () => {
-  const location  = useLocation();
-  const navigate  = useNavigate();
-  const { totalPages, isDarkMode, filters, requestData } = location.state || { totalPages: 0, isDarkMode: false };
-  const [delayPhase, setDelayPhase] = useState(filters && Object.keys(filters).length > 0);
-  const [progress, setProgress] = useState(0);
-  const [showTerminal, setShowTerminal] = useState(false);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { totalPages, isDarkMode, requestData } = location.state || { totalPages: 1, isDarkMode: false };
+  const [progress, setProgress] = useState(5);
+  const [showTerminal, setShowTerminal] = useState(true);
   const [logs, setLogs] = useState([]);
   const [apiError, setApiError] = useState(null);
   const lastLogRef = useRef(null);
-  const hasFiredRef = useRef(false); // evita doppia chiamata in StrictMode
+  const hasFiredRef = useRef(false);
 
-  const SECONDS_PER_PAGE = 75;
-  const UPDATE_INTERVAL = 6.2;
-  const totalTimeInSeconds = totalPages * SECONDS_PER_PAGE;
-  const totalSteps = Math.ceil(totalTimeInSeconds / UPDATE_INTERVAL);
-  const progressPerStep = 100 / totalSteps;
-
-  // --- CHIAMATA API: parte quando la fase di delay è terminata ---
-  // ProcessingPage è il componente montato durante l'attesa, quindi è il posto
-  // corretto per fare la POST. Questo evita setState su componente smontato.
   useEffect(() => {
-    if (!requestData) return;         // nessun dato → niente da fare
-    if (hasFiredRef.current) return;  // già partita (StrictMode double-invoke)
+    if (!requestData) return;
+    if (hasFiredRef.current) return;
     hasFiredRef.current = true;
 
     const runSearch = async () => {
       try {
         const response = await axios.post('http://localhost:5000/api/search', requestData);
+        setProgress(100);
         navigate('/results', {
           state: {
             results: response.data,
-            searchQuery: requestData.query,
+            searchQuery: requestData.raw_query || requestData.query,
             keywords: requestData.keywords,
             meshTerms: requestData.m_s,
             isDarkMode,
@@ -50,7 +41,7 @@ const ProcessingPage = () => {
     };
 
     runSearch();
-  }, [delayPhase]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [requestData, navigate, isDarkMode]);
 
   useEffect(() => {
     document.body.style.backgroundColor = isDarkMode ? '#121212' : '#f0f4f8';
@@ -60,124 +51,42 @@ const ProcessingPage = () => {
     };
   }, [isDarkMode]);
 
-  // Gestione della fase di delay (barra rossa)
   useEffect(() => {
-    let delayTimer;
-    let redProgressTimer;
+    if (apiError) return;
+    const estSeconds = Math.max(15, Math.min(90, (Number(totalPages) || 10) * 1.2));
+    const step = 90 / (estSeconds * 2);
+    const timer = setInterval(() => {
+      setProgress((prev) => Math.min(prev + step, 95));
+    }, 500);
+    return () => clearInterval(timer);
+  }, [apiError, totalPages]);
 
-    if (delayPhase) {
-      console.log('Inizio fase di attesa filtri (barra rossa)...');
-      
-      // Reset del progresso all'inizio della fase rossa
-      setProgress(0);
-      
-      let steps = 0;
-      const maxSteps = 35; // 35 secondi
-      const interval = 1000; // 1 secondo
-      const stepProgress = 99 / maxSteps; // Incremento per arrivare al 99%
-
-      redProgressTimer = setInterval(() => {
-        steps++;
-        setProgress(prev => {
-          const newProgress = Math.min(prev + stepProgress, 99);
-          console.log(`Progresso barra rossa: ${Math.round(newProgress)}%`);
-          return newProgress;
-        });
-
-        // Quando raggiungiamo i 35 secondi
-        if (steps >= maxSteps) {
-          clearInterval(redProgressTimer);
-          console.log('Barra rossa completata al 99%. Avvio transizione...');
-          
-          // Breve pausa prima di resettare e passare alla barra blu
-          setTimeout(() => {
-            console.log('Reset progresso e avvio barra blu...');
-            setProgress(0);
-            setDelayPhase(false);
-          }, 500); // Pausa di 500ms per rendere visibile il reset
-        }
-      }, interval);
-
-      // Timer di sicurezza per assicurarsi che la fase termini
-      delayTimer = setTimeout(() => {
-        clearInterval(redProgressTimer);
-        console.log('Timer di sicurezza attivato - Fine fase di attesa');
-        setProgress(0);
-        setDelayPhase(false);
-      }, (maxSteps + 1) * interval);
-    }
-
-    return () => {
-      clearTimeout(delayTimer);
-      clearInterval(redProgressTimer);
-    };
-  }, [delayPhase]);
-
-  // Gestione della fase di processing (barra blu)
-  useEffect(() => {
-    let blueTimer;
-
-    // La barra blu parte sempre quando non siamo nella fase di delay
-    if (!delayPhase) {
-      console.log('Avvio barra blu di processing...');
-      
-      blueTimer = setInterval(() => {
-        setProgress(prev => {
-          const newProgress = Math.min(prev + progressPerStep, 99);
-          console.log(`Progresso barra blu: ${Math.round(newProgress)}%`);
-          return newProgress;
-        });
-      }, UPDATE_INTERVAL * 1000);
-    }
-
-    return () => {
-      if (blueTimer) {
-        clearInterval(blueTimer);
-      }
-    };
-  }, [delayPhase, progressPerStep]);
-
-  // Funzione per il fetch dei log
   const fetchLogs = async () => {
-    console.log('Eseguo fetch dei log...');
     try {
       const response = await fetch('http://localhost:5000/log');
-      if (!response.ok) {
-        throw new Error('Network response was not ok');
-      }
+      if (!response.ok) return;
       const data = await response.json();
-      console.log('Dati dei log ricevuti:', data);
-      const filteredData = data.filter(log => !log.includes("GET /log HTTP/1.1"));
-      setLogs(prevLogs => {
-        console.log('Numero log prima del merge:', prevLogs.length);
-        const newLogs = [...prevLogs, ...filteredData];
-        console.log('Numero log dopo il merge:', newLogs.length);
-        return newLogs;
-      });
+      const filteredData = data.filter((log) => !log.includes('GET /log HTTP/1.1'));
+      if (filteredData.length > 0) {
+        setLogs((prevLogs) => [...prevLogs, ...filteredData]);
+      }
     } catch (error) {
-      console.error('Errore nel fetch dei log:', error);
+      console.error('Log polling error:', error);
     }
   };
 
-  // Timer per il fetch periodico dei log
   useEffect(() => {
-    console.log('Avvio intervallo per il fetch dei log');
     const logInterval = setInterval(fetchLogs, 1000);
-    return () => {
-      clearInterval(logInterval);
-      console.log('Intervallo per il fetch dei log cancellato');
-    };
+    return () => clearInterval(logInterval);
   }, []);
 
-  // Funzione per mostrare/nascondere il terminale
-  const toggleTerminal = () => {
-    console.log('Toggle terminal. Stato prima:', showTerminal);
-    setShowTerminal(prev => {
-      const newState = !prev;
-      console.log('Stato terminale dopo il toggle:', newState);
-      return newState;
-    });
-  };
+  useEffect(() => {
+    if (lastLogRef.current) {
+      lastLogRef.current.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [logs]);
+
+  const toggleTerminal = () => setShowTerminal((prev) => !prev);
 
   return (
     <div
@@ -188,14 +97,10 @@ const ProcessingPage = () => {
         height: '100vh',
       }}
     >
-      {/* Barra superiore */}
       <div
         style={{
           backgroundColor: isDarkMode ? '#1f1f1f' : 'rgba(255, 255, 255, 0.8)',
           padding: '10px 20px',
-          boxShadow: 'none',
-          position: 'relative',
-          zIndex: 1,
           width: '100%',
           textAlign: 'center',
         }}
@@ -208,18 +113,12 @@ const ProcessingPage = () => {
             fontFamily: 'Sora, Arial, sans-serif',
             letterSpacing: '-1px',
             display: 'inline-block',
-            background: isDarkMode
-              ? 'linear-gradient(45deg, #1e90ff, #87cefa)'
-              : 'linear-gradient(45deg, #000080, #0066cc)',
-            WebkitBackgroundClip: 'text',
-            WebkitTextFillColor: 'transparent',
           }}
         >
           FGTD
         </div>
       </div>
 
-      {/* Contenuto principale */}
       <div
         className="w-full max-w-md p-6 rounded-lg shadow-md text-center mt-8"
         style={{
@@ -228,42 +127,30 @@ const ProcessingPage = () => {
           border: isDarkMode ? '1px solid #cccccc' : '1px solid #dddddd',
         }}
       >
-        <h1
-          className="text-3xl font-bold mb-4"
-          style={{ color: isDarkMode ? '#1e90ff' : '#000080' }}
-        >
-          Processing <span>Your Request</span>
+        <h1 className="text-3xl font-bold mb-4" style={{ color: isDarkMode ? '#1e90ff' : '#000080' }}>
+          Querying <span>NCBI E-utilities</span>
         </h1>
-        <p
-          className="text-lg mb-8"
-          style={{ color: isDarkMode ? '#cccccc' : '#333333' }}
-        >
-          Please wait while we search for your data. This may take a few minutes depending on the number of pages and websites traffic.
-        </p>
-        
-        {/* Indicatore della fase corrente */}
-        <p
-          style={{ 
-            fontSize: '12px', 
-            color: isDarkMode ? '#888888' : '#666666',
-            marginBottom: '10px'
-          }}
-        >
-          {delayPhase ? 'Applying filters...' : 'Processing data...'}
+        <p className="text-lg mb-8" style={{ color: isDarkMode ? '#cccccc' : '#333333' }}>
+          Batch fetching complete GEO Series metadata and PubMed citation counts via NCBI API...
         </p>
 
-        {/* Messaggio di errore API (visibile solo in caso di fallimento) */}
+        <p style={{ fontSize: '12px', color: isDarkMode ? '#888888' : '#666666', marginBottom: '10px' }}>
+          Fetching esearch, esummary, and elink cited-in counts...
+        </p>
+
         {apiError && (
-          <div style={{
-            backgroundColor: '#fff0f0',
-            border: '1px solid #ff4c4c',
-            borderRadius: '6px',
-            padding: '12px 16px',
-            marginBottom: '12px',
-            color: '#cc0000',
-            fontSize: '13px',
-            textAlign: 'left',
-          }}>
+          <div
+            style={{
+              backgroundColor: '#fff0f0',
+              border: '1px solid #ff4c4c',
+              borderRadius: '6px',
+              padding: '12px 16px',
+              marginBottom: '12px',
+              color: '#cc0000',
+              fontSize: '13px',
+              textAlign: 'left',
+            }}
+          >
             <strong>Error:</strong> {apiError}
             <br />
             <button
@@ -284,7 +171,6 @@ const ProcessingPage = () => {
           </div>
         )}
 
-        {/* Barra di progresso e percentuale */}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: '6px' }}>
           <div
             className="rounded-full relative overflow-hidden"
@@ -297,11 +183,9 @@ const ProcessingPage = () => {
             <div
               style={{
                 width: `${progress}%`,
-                background: delayPhase
-                  ? 'linear-gradient(to right, #ff9999, #ff6666)' // rosso chiaro
-                  : isDarkMode
-                    ? 'linear-gradient(to right, #1e90ff, #00bfff)' // blu scuro
-                    : 'linear-gradient(to right, #00bfff, #0066cc)', // blu chiaro
+                background: isDarkMode
+                  ? 'linear-gradient(to right, #1e90ff, #00bfff)'
+                  : 'linear-gradient(to right, #00bfff, #0066cc)',
                 height: '100%',
                 borderRadius: '4px',
                 transition: 'width 0.3s ease',
@@ -314,7 +198,6 @@ const ProcessingPage = () => {
         </div>
       </div>
 
-      {/* Pulsante per il terminale */}
       <button
         onClick={toggleTerminal}
         style={{
@@ -334,7 +217,6 @@ const ProcessingPage = () => {
         {showTerminal ? 'Hide Terminal' : 'Show Terminal'}
       </button>
 
-      {/* Terminale */}
       {showTerminal && (
         <div
           className="fixed bottom-0 left-0 w-full h-1/3 p-4 rounded-t-lg overflow-y-auto shadow-lg"
@@ -346,22 +228,8 @@ const ProcessingPage = () => {
             borderTop: `1px solid ${isDarkMode ? '#cccccc' : '#dddddd'}`,
           }}
         >
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              marginBottom: '10px',
-            }}
-          >
-            <h2
-              style={{
-                fontSize: '18px',
-                color: isDarkMode ? '#1e90ff' : '#0066cc',
-              }}
-            >
-              Terminal Logs
-            </h2>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+            <h2 style={{ fontSize: '18px', color: isDarkMode ? '#1e90ff' : '#0066cc' }}>Terminal Logs</h2>
             <button
               onClick={toggleTerminal}
               style={{
@@ -392,14 +260,8 @@ const ProcessingPage = () => {
               </p>
             ))
           ) : (
-            <p
-              style={{
-                fontFamily: 'Courier New, monospace',
-                fontSize: '14px',
-                color: isDarkMode ? '#cccccc' : '#333333',
-              }}
-            >
-              No logs available.
+            <p style={{ fontFamily: 'Courier New, monospace', fontSize: '14px', color: isDarkMode ? '#cccccc' : '#333333' }}>
+              Waiting for backend logs...
             </p>
           )}
         </div>
