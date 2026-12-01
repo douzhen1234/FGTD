@@ -155,16 +155,36 @@ class _RateLimitedNCBIClient:
         self._lock = threading.Lock()
         self._last_request_ts = 0.0
         self._local = threading.local()
-        self._shared_session = requests.Session()
-        self._shared_session.headers.update({"User-Agent": f"FGTD-EUtils/2.2 ({self.email})"})
+        self._shared_session = self._new_session()
+
+    def _new_session(self):
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": f"FGTD-EUtils/2.2 ({self.email})"})
+        return sess
+
+    def _reset_session(self):
+        if not self.api_key:
+            with _NOKEY_RATE_LOCK:
+                try:
+                    self._shared_session.close()
+                except Exception:
+                    pass
+                self._shared_session = self._new_session()
+        else:
+            sess = getattr(self._local, "session", None)
+            if sess is not None:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+            self._local.session = self._new_session()
 
     def _get_session(self):
         if not self.api_key:
             return self._shared_session
         sess = getattr(self._local, "session", None)
         if sess is None:
-            sess = requests.Session()
-            sess.headers.update({"User-Agent": f"FGTD-EUtils/2.2 ({self.email})"})
+            sess = self._new_session()
             self._local.session = sess
         return sess
 
@@ -245,10 +265,11 @@ class _RateLimitedNCBIClient:
                         _NOKEY_LAST_TS = time.monotonic()
 
                 if resp.status_code in (429, 500, 502, 503, 504):
-                    backoff = min(10.0, (1.8 ** attempt) + random.uniform(0.3, 0.8))
+                    backoff = min(8.0, (1.6 ** attempt) + random.uniform(0.3, 0.7))
                     if not self.api_key:
                         with _NOKEY_RATE_LOCK:
                             _NOKEY_COOLDOWN_UNTIL = max(_NOKEY_COOLDOWN_UNTIL, time.monotonic() + backoff)
+                    self._reset_session()
                     logging.warning(
                         f"NCBI HTTP {resp.status_code} on {endpoint}, retrying in {backoff:.2f}s (attempt {attempt + 1}/{max_retries})"
                     )
@@ -260,8 +281,9 @@ class _RateLimitedNCBIClient:
                 return resp
             except requests.RequestException as exc:
                 last_err = exc
+                self._reset_session()
                 if attempt < max_retries - 1:
-                    backoff = min(10.0, (1.8 ** attempt) + random.uniform(0.3, 0.8))
+                    backoff = min(8.0, (1.5 ** attempt) + random.uniform(0.2, 0.6))
                     logging.warning(
                         f"NCBI request error on {endpoint}: {exc}, retrying in {backoff:.2f}s (attempt {attempt + 1}/{max_retries})"
                     )
@@ -523,13 +545,13 @@ def _resolve_gpl_titles(client, gpl_nums):
     return gpl_map
 
 
-def _fetch_elink_citedin_batch(client, pmid_chunk):
+def _fetch_elink_citedin_batch(client, pmid_chunk, max_retries=3):
     """Query pubmed_pubmed_citedin for a list of PMIDs; returns dict[pmid -> set[citing_pmid]]."""
     payload = [("dbfrom", "pubmed"), ("linkname", "pubmed_pubmed_citedin"), ("retmode", "json")]
     for p in pmid_chunk:
         payload.append(("id", str(p)))
 
-    resp = client.request("elink.fcgi", method="POST", data=payload)
+    resp = client.request("elink.fcgi", method="POST", data=payload, max_retries=max_retries)
     data = resp.json()
     out = {str(p): set() for p in pmid_chunk}
     for linkset in data.get("linksets", []):
@@ -547,32 +569,36 @@ def _fetch_elink_citedin_batch(client, pmid_chunk):
 
 
 def _fetch_all_citations(client, pmids):
-    """Fetch pubmed_pubmed_citedin sets for all unique PMIDs with controlled concurrency and fallback."""
+    """Fetch pubmed_pubmed_citedin sets with small batches and bisection fallback to prevent
+    large-payload SSL EOF cascades."""
     cited_map = {}
     if not pmids:
         return cited_map
 
-    batch_size = 50
+    batch_size = 20
     chunks = [pmids[i : i + batch_size] for i in range(0, len(pmids), batch_size)]
     logging.info(f"Fetching citations via NCBI elink for {len(pmids)} unique PMIDs ({len(chunks)} batches)...")
 
-    def _run_chunk(chunk):
+    def _fetch_with_bisect(chunk):
         try:
-            return _fetch_elink_citedin_batch(client, chunk)
+            return _fetch_elink_citedin_batch(client, chunk, max_retries=2)
         except Exception as exc:
-            logging.warning(f"Batch elink failed for {len(chunk)} PMIDs ({exc}); falling back per PMID")
-            sub_res = {}
-            for p in chunk:
-                try:
-                    sub_res.update(_fetch_elink_citedin_batch(client, [p]))
-                except Exception as inner_exc:
-                    logging.warning(f"Single elink failed for PMID {p}: {inner_exc}")
-                    sub_res[str(p)] = set()
-            return sub_res
+            if len(chunk) <= 1:
+                p = chunk[0] if chunk else ""
+                logging.warning(f"Single elink failed for PMID {p}: {exc}")
+                return {str(p): set()} if p else {}
+            mid = len(chunk) // 2
+            logging.warning(
+                f"Batch elink failed for {len(chunk)} PMIDs ({exc}); bisecting into {mid}+{len(chunk) - mid}"
+            )
+            res = {}
+            res.update(_fetch_with_bisect(chunk[:mid]))
+            res.update(_fetch_with_bisect(chunk[mid:]))
+            return res
 
-    max_workers = 3 if client.api_key else 2
+    max_workers = 3 if client.api_key else 1
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(_run_chunk, ch) for ch in chunks]
+        futures = [executor.submit(_fetch_with_bisect, ch) for ch in chunks]
         for fut in as_completed(futures):
             cited_map.update(fut.result())
 
