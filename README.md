@@ -24,10 +24,10 @@ This V2 fork replaces browser scraping with a pure **NCBI E-utilities** pipeline
 ### 1. Pure NCBI E-utilities Concurrent Headless Engine
 - Replaces `Selenium`, `BeautifulSoup`, `Qdrant`, and `SentenceTransformers` with a direct, thread-safe NCBI E-utilities client chaining `esearch.fcgi` -> `esummary.fcgi` -> `elink.fcgi` (`pubmed_pubmed_citedin`) -> `efetch.fcgi` (`medline`).
 - Cuts backend runtime dependencies down to **8 core Python packages** (`flask`, `flask_cors`, `pandas`, `biopython`, `openpyxl`, `werkzeug`, `requests`, `numpy`), running cleanly from source across **Windows, Linux, and macOS**.
-- Retains datasets that lack an associated PMID (`Citations = 0`) instead of silently dropping them, and ranks results directly by objective bibliometric/cohort metrics (`Citations`, `Samples`, `Date`).
+- Retains all retrieved GEO Series including those without an associated PMID (setting Citations = 0), and ranks results directly by objective bibliometric and cohort metrics (Citations, Samples, Date).
 
 ### 2. Zero-Config Out-of-the-Box & Adaptive Throttling
-- **No mandatory login barrier:** Both `Email` and `NCBI API Key` are completely optional in the UI and API. When `FGTD_NCBI_EMAIL` is unset, requests fall back to an RFC 2606 anonymous placeholder (`fgtd.research@example.com`).
+- **No mandatory login barrier (real contact email recommended for bulk runs):** Both `Email` and `NCBI API Key` are optional in the UI and API. When `FGTD_NCBI_EMAIL` is unset, requests fall back to an RFC 2606 anonymous placeholder (`fgtd.research@example.com`) so researchers can test the app immediately. However, per official NCBI E-utilities policy, supplying your real contact email (`FGTD_NCBI_EMAIL` or UI field) is strongly recommended—especially for large-scale batch retrievals—so NCBI can reach you directly before throttling unusual traffic.
 - **Keyless rate-limit safety (`< 2.8 req/s`):** When `FGTD_NCBI_API_KEY` is omitted, the client strips `api_key` completely from all request parameters and enforces a process-wide mutex, a 3-slot `1.25s` sliding window, and serialized HTTP Keep-Alive dispatch (`<= 2.3 req/s` typical, strictly `< 2.8 req/s`) to prevent TLS arrival compression and `HTTP 429` errors. Providing an optional key unlocks `<= 9.5 req/s`.
 - **NCBI `espell.fcgi` integration & high-recall filtering:** Automatically detects query typos (e.g., `brest cancer` -> `breast cancer`) in both interactive Query Check and direct search, while removing narrow field filters (`Subset Variables`, `Attribute Name`, `Supplementary Files`) from query construction to avoid false-negative drops.
 
@@ -61,11 +61,11 @@ This V2 fork replaces browser scraping with a pure **NCBI E-utilities** pipeline
 - **Node.js 18+** & **npm**
 
 ### 1. Optional Environment Configuration
-You can run FGTD immediately with zero configuration. To unlock `<= 9.5 req/s` NCBI throughput, copy `.env.example` to `.env` in the repository root (never committed) or export environment variables directly:
+You can run FGTD immediately with zero configuration. For large-scale batch queries (or to unlock `<= 9.5 req/s` NCBI throughput), copy `.env.example` to `.env` in the repository root (never committed) or export environment variables directly to configure your real contact email and optional API key:
 
 ```bash
 cp .env.example .env
-# Edit .env to set optional FGTD_NCBI_API_KEY and FGTD_NCBI_EMAIL
+# Edit .env to set FGTD_NCBI_EMAIL (recommended per NCBI policy) and optional FGTD_NCBI_API_KEY
 ```
 
 ### 2. Backend Setup
@@ -134,3 +134,13 @@ FGTD/
 - **Upstream Project:** Built on **[SorenKK/FGTD](https://github.com/SorenKK/FGTD)** by Francesco Orilio et al. (2026) under the [MIT License](LICENSE).
 - **NCBI Resources:** Powered by NCBI Entrez E-utilities (`esearch`, `esummary`, `elink`, `efetch`, `espell`) and GEO FTP `series_matrix` headers.
 - **AI Assistance:** Gemini Hydrogen and Neno were used to assist with code refactoring, architectural optimization, and documentation in this fork.
+
+---
+
+## How to Cite
+
+This repository is an engineering refactoring fork derived from the upstream **FGTD** project. If you use this software in scientific research, please cite the original FGTD paper (**DOI:** `10.21203/rs.3.rs-11430565/v1`) and consult the upstream citation section for the latest bibliographic metadata upon journal publication:
+
+- Upstream citation guide: **[https://github.com/SorenKK/FGTD#how-to-cite](https://github.com/SorenKK/FGTD#how-to-cite)**
+- Machine-readable citation metadata: [CITATION.cff](CITATION.cff)
+

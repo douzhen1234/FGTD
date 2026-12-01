@@ -297,7 +297,7 @@ const SearchForm = () => {
         return term;
     };
     const focusDescriptions = {
-        email: "Optional. Leave blank to automatically use the built-in default NCBI compliance contact.",
+        email: "Optional (recommended for large batch queries per NCBI E-utilities policy so NCBI can contact you before limiting traffic). Leave blank to use the built-in RFC 2606 placeholder.",
         query: "Type your biological or clinical query here (e.g., 'lung adenocarcinoma', 'diabetes', 'breast cancer'). NCBI eSpell automatically checks for spelling typos.",
         keywords: "Optional. Keywords are searched by exact match inside the GEO title/summary and, when available, the PubMed abstract. For each keyword you enter, a binary column (0/1) will appear in the table — '1' means the term was found.",
         mesh: "Optional. MeSH (Medical Subject Headings) are the official NLM vocabulary used to index PubMed articles. Each term you enter is looked up in the MeSH section of the linked PubMed article and marked 1/0 in the table without excluding datasets lacking a PMID.",
@@ -798,7 +798,7 @@ const SearchForm = () => {
                                     />
                                     <input
                                         type="email"
-                                        placeholder="Email (optional — default compliance contact used if omitted)"
+                                        placeholder="Email (optional — real email recommended for bulk queries; placeholder used if blank)"
                                         value={email}
                                         onChange={(e) => setEmail(e.target.value)}
                                         style={{

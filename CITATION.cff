@@ -1,0 +1,70 @@
+cff-version: 1.2.0
+message: "If you use FGTD, or software derived from it, please cite the article below and the software archive."
+title: "FGTD: From GEO To Dataset"
+abstract: "Desktop application for GEO dataset discovery with sample-level metadata extraction and local semantic relevance scoring."
+type: software
+version: "1.0.0"
+date-released: 2026-10-19
+license: MIT
+repository-code: "https://github.com/SorenKK/FGTD"
+doi: 10.5281/zenodo.20731387
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.20731387
+    description: "Zenodo concept DOI (all versions)"
+  - type: doi
+    value: 10.5281/zenodo.23472013
+    description: "Zenodo version DOI (v1.0.0)"
+authors:
+  - given-names: Francesco
+    family-names: Orilio
+    affiliation: "University of Palermo"
+  - given-names: Alice
+    family-names: Turdo
+    affiliation: "University of Palermo"
+  - given-names: Francesca
+    family-names: Angeloro
+    affiliation: "University of Palermo"
+  - given-names: Giovanni
+    family-names: Nigita
+    affiliation: "The Ohio State University"
+  - given-names: Giorgio
+    family-names: Stassi
+    affiliation: "University of Palermo"
+  - given-names: Matilde
+    family-names: Todaro
+    affiliation: "University of Palermo"
+  - given-names: Sebastiano
+    family-names: Di Bella
+    affiliation: "University of Palermo"
+keywords:
+  - GEO
+  - dataset discovery
+  - metadata extraction
+  - semantic search
+  - bioinformatics
+preferred-citation:
+  type: article
+  title: "FGTD: a desktop application for GEO dataset discovery with sample-level metadata extraction and local semantic relevance scoring"
+  doi: 10.21203/rs.3.rs-11430565/v1
+  publisher:
+    name: "Research Square"
+  year: 2026
+  status: preprint
+  authors:
+    - given-names: Francesco
+      family-names: Orilio
+    - given-names: Alice
+      family-names: Turdo
+    - given-names: Francesca
+      family-names: Angeloro
+    - given-names: Giovanni
+      family-names: Nigita
+    - given-names: Francesco
+      family-names: Verona
+    - given-names: Giorgio
+      family-names: Stassi
+    - given-names: Matilde
+      family-names: Todaro
+    - given-names: Sebastiano
+      family-names: Di Bella
